@@ -155,13 +155,16 @@ export default function StaffBonusDashboard({ user }) {
         staffMap[sid].total_sales += (o.total_amount || 0);
         
         // Track Cash & UPI Breakdown
-        if (o.payment_method === 'POS_SPLIT') {
-          staffMap[sid].cash_collected += ((o.collected_cash || 0) - (o.return_cash || 0));
-          staffMap[sid].upi_collected += (o.total_amount || 0) - ((o.collected_cash || 0) - (o.return_cash || 0));
-        } else if (o.payment_method === 'POS_CASH' || o.payment_method === 'CASH') {
-          staffMap[sid].cash_collected += ((o.collected_cash || 0) - (o.return_cash || 0));
-        } else if (o.payment_method === 'UPI' || o.payment_method === 'POS_UPI') {
-          staffMap[sid].upi_collected += (o.total_amount || 0);
+        const pm = (o.payment_method || '').toUpperCase();
+        if (pm === 'POS_SPLIT') {
+          const sCash = Number(o.metadata?.split_cash ?? ((o.collected_cash || 0) - (o.return_cash || 0))) || 0;
+          const sUpi = Number(o.metadata?.split_upi ?? ((o.total_amount || 0) - sCash)) || 0;
+          staffMap[sid].cash_collected += sCash;
+          staffMap[sid].upi_collected += sUpi;
+        } else if (pm === 'POS_CASH' || pm === 'CASH' || ((pm === 'PAY_ON_DELIVERY' || pm === 'PAY_LATER') && o.metadata?.settled_payment_mode === 'CASH')) {
+          staffMap[sid].cash_collected += Number(o.total_amount || 0);
+        } else if (['UPI', 'POS_UPI', 'DEMO_UPI', 'ONLINE', 'CARD', 'DEMO_CARD'].includes(pm) || ((pm === 'PAY_ON_DELIVERY' || pm === 'PAY_LATER') && o.metadata?.settled_payment_mode === 'UPI')) {
+          staffMap[sid].upi_collected += Number(o.total_amount || 0);
         }
         if (new Date(o.timestamp) < new Date(staffMap[sid].first_order_date)) staffMap[sid].first_order_date = o.timestamp;
         if (new Date(o.timestamp) > new Date(staffMap[sid].last_order_date)) staffMap[sid].last_order_date = o.timestamp;
@@ -196,19 +199,29 @@ export default function StaffBonusDashboard({ user }) {
     if (!reportData || !reportData.staff_sales) return [];
 
     return reportData.staff_sales.map(staff => {
-      const qualifies = staff.total_sales >= salesThreshold;
+      const totalSales = Number(staff.total_sales || 0);
+      const totalOrders = Number(staff.total_orders || 0);
+      const cashCollected = Number(staff.cash_sales ?? staff.cash_collected ?? 0);
+      const upiCollected = Number(staff.upi_sales ?? staff.upi_collected ?? 0);
+      const avgOrderValue = staff.avg_order_value ?? (totalOrders > 0 ? Math.round(totalSales / totalOrders) : 0);
+      const qualifies = totalSales >= salesThreshold;
       let bonusAmount = 0;
 
       if (qualifies) {
         if (bonusType === 'percentage') {
-          bonusAmount = (staff.total_sales * (Number(bonusRate) || 0)) / 100;
+          bonusAmount = (totalSales * (Number(bonusRate) || 0)) / 100;
         } else {
-          bonusAmount = (staff.total_orders * (Number(bonusRate) || 0));
+          bonusAmount = (totalOrders * (Number(bonusRate) || 0));
         }
       }
 
       return {
         ...staff,
+        total_sales: totalSales,
+        total_orders: totalOrders,
+        cash_collected: cashCollected,
+        upi_collected: upiCollected,
+        avg_order_value: avgOrderValue,
         qualifies,
         bonusAmount: Math.round(bonusAmount * 100) / 100
       };
@@ -250,6 +263,7 @@ export default function StaffBonusDashboard({ user }) {
       'Orders Completed',
       'Gross Sales (INR)',
       'Cash Handled (INR)',
+      'UPI Sales (INR)',
       'Avg Ticket Value (INR)',
       'Bonus Formula',
       'Bonus Payable (INR)'
@@ -262,11 +276,12 @@ export default function StaffBonusDashboard({ user }) {
       s.cinema_name,
       s.role,
       s.total_orders,
-      s.total_sales.toFixed(2),
-      s.cash_collected.toFixed(2),
+      (s.total_sales || 0).toFixed(2),
+      (s.cash_collected || 0).toFixed(2),
+      (s.upi_collected || 0).toFixed(2),
       s.avg_order_value || 0,
       bonusType === 'percentage' ? `${bonusRate}% of Sales` : `₹${bonusRate} per order`,
-      s.bonusAmount.toFixed(2)
+      (s.bonusAmount || 0).toFixed(2)
     ]);
 
     const csvContent = [headers.join(','), ...rows.map(r => r.map(v => `"${v}"`).join(','))].join('\n');

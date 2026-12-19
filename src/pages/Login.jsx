@@ -200,6 +200,7 @@ export default function Login({ onLogin }) {
       onLogin({
         ...staff,
         cinema_name: matchedCinema.name,
+        pin: pin.trim(),
       });
 
     } catch (err) {

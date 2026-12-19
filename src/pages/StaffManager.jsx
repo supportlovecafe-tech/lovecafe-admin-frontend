@@ -8,6 +8,7 @@ export default function StaffManager() {
   const [loading, setLoading] = useState(true);
   const [expandedOutlet, setExpandedOutlet] = useState(null);
   const [editingStaff, setEditingStaff] = useState(null);
+  const [editingOriginalName, setEditingOriginalName] = useState('');
   const [isFormModalOpen, setIsFormModalOpen] = useState(false);
   
   const [formData, setFormData] = useState({ 
@@ -50,12 +51,14 @@ export default function StaffManager() {
 
   const resetForm = () => {
     setEditingStaff(null);
+    setEditingOriginalName('');
     setFormData({ name: '', employeeCode: '', email: '', pin: '', role: 'OUTLET_MANAGER', cinemaId: '', permissions: ['orders', 'menu', 'history', 'sales'] });
     setIsFormModalOpen(false);
   };
 
   const handleEditStaff = (staff) => {
     setEditingStaff(staff.id);
+    setEditingOriginalName(staff.full_name || '');
     setFormData({
       name: staff.full_name || '',
       employeeCode: staff.employee_code || '',
@@ -86,6 +89,27 @@ export default function StaffManager() {
     if (!formData.pin || formData.pin.length < 4) {
       alert('PIN must be at least 4 digits.');
       return;
+    }
+
+    const outletStaff = staffByOutlet[formData.cinemaId] || [];
+    const duplicatePin = outletStaff.find(
+      s => s.pin && String(s.pin).trim() === String(formData.pin).trim() && s.id !== editingStaff
+    );
+    if (duplicatePin) {
+      alert(`PIN ${formData.pin} is already assigned to "${duplicatePin.full_name || 'another staff'}" at this outlet. Please use a unique PIN.`);
+      return;
+    }
+
+    if (
+      editingStaff &&
+      editingOriginalName &&
+      formData.name.trim() &&
+      formData.name.trim() !== editingOriginalName.trim()
+    ) {
+      const ok = window.confirm(
+        `Warning: Renaming "${editingOriginalName}" to "${formData.name.trim()}" keeps the same Staff ID, which reassigns past sales and any open terminal session.\n\nIf you are onboarding a NEW employee, click Cancel and use "+ ADD STAFF" instead.\n\nClick OK only if you intentionally want to rename this existing profile.`
+      );
+      if (!ok) return;
     }
 
     setLoading(true);

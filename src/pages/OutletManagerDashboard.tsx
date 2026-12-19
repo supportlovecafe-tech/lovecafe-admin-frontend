@@ -40,7 +40,7 @@ export const safeParseItems = (itemsString: any) => {
   }
 };
 
-export default function OutletManagerDashboard({ user }: { user: any }) {
+export default function OutletManagerDashboard({ user, onSwitchStaff }: { user: any; onSwitchStaff?: (staff: any) => void }) {
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeChat, setActiveChat] = useState<Order | null>(null);
@@ -85,6 +85,15 @@ export default function OutletManagerDashboard({ user }: { user: any }) {
       return [];
     }
   });
+
+  useEffect(() => {
+    try {
+      const saved = localStorage.getItem(staffStorageKey);
+      setPinnedOrderIds(saved ? JSON.parse(saved) : []);
+    } catch {
+      setPinnedOrderIds([]);
+    }
+  }, [staffStorageKey]);
 
   const togglePinOrder = (orderId: string) => {
     setPinnedOrderIds(prev => {
@@ -596,7 +605,34 @@ export default function OutletManagerDashboard({ user }: { user: any }) {
         return;
       }
 
-      // 3. Unlock KDS and immediately reload orders
+      // 3. Switch active staff session to whichever staff entered their PIN
+      const unlockedStaff = staffList[0];
+      if (unlockedStaff) {
+        let employeeCode = (unlockedStaff as any).employee_code || null;
+        if (!employeeCode && unlockedStaff.id) {
+          try {
+            const { data: prof } = await supabase
+              .from('profiles')
+              .select('employee_code')
+              .eq('id', unlockedStaff.id)
+              .maybeSingle();
+            if (prof?.employee_code) employeeCode = prof.employee_code;
+          } catch {}
+        }
+        const switchedProfile = {
+          ...unlockedStaff,
+          employee_code: employeeCode,
+          cinema_name: user?.cinema_name || cinemaName,
+          pin: lockPin.trim(),
+        };
+        if (onSwitchStaff) {
+          onSwitchStaff(switchedProfile);
+        } else {
+          localStorage.setItem('ce_admin_profile', JSON.stringify(switchedProfile));
+        }
+      }
+
+      // 4. Unlock KDS and immediately reload orders
       setSessionNeedsRelogin(false);
       setIsPinLocked(false);
       setLockPin('');
