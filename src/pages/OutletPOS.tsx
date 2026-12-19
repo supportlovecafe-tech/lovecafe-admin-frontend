@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from '../lib/supabase';
 import { API_BASE_URL } from '../lib/config';
 import { 
@@ -14,6 +14,9 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
   const [cart, setCart] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [placingOrder, setPlacingOrder] = useState(false);
+  const placingOrderRef = useRef(false);
+  const syncingOutboxRef = useRef(false);
+  const activeAttemptRef = useRef<{ signature: string; idempotencyKey: string; displayId: string } | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   
   // Customer & Payment Details
@@ -526,6 +529,7 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
   const isSplitMismatch = isSplitMode && (!isSplitBalanced || !isTenderedCashValid);
 
   const handlePlaceOrder = async () => {
+    if (placingOrderRef.current) return;
     if (cart.length === 0) return;
     if (!customerPhone || !screenNumber || !seatNumber) {
         setIsMobileCartOpen(true);
@@ -565,6 +569,8 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
         }
     }
 
+    // Synchronous lock before any await so rapid double-clicks / Enter presses are ignored immediately
+    placingOrderRef.current = true;
     setPlacingOrder(true);
 
     try {
@@ -607,11 +613,6 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
 
         const locationString = `OUTLET, ${cinemaName}, ${screenNumber}, ${cleanSeat}`;
 
-        const timestampStr = Date.now().toString();
-        const shortTime = timestampStr.substring(timestampStr.length - 4);
-        const randomStr = Math.floor(100 + Math.random() * 900).toString();
-        const displayId = `OUTLET-${shortTime}${randomStr}`;
-        
         const itemsJson = cart.map(item => ({
             id: item.is_combo ? (item.combo_id || item.id) : (item.food_id || item.id),
             food_id: item.is_combo ? null : (item.food_id || item.id),
@@ -629,6 +630,30 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
             combo_name: item.is_combo ? (item.combo_name || item.name) : null,
             apply_gst: item.apply_gst
         }));
+
+        // Reuse the same idempotencyKey & displayId across slow-network retries for the same checkout attempt
+        const attemptSignature = JSON.stringify({
+            cinemaId,
+            cleanPhone,
+            screenNumber,
+            cleanSeat,
+            paymentMode,
+            total,
+            splitCash,
+            splitUpi,
+            items: itemsJson.map(i => [i.id, i.quantity, i.food_price, i.addons, i.item_note])
+        });
+        if (!activeAttemptRef.current || activeAttemptRef.current.signature !== attemptSignature) {
+            const timestampStr = Date.now().toString();
+            const shortTime = timestampStr.substring(timestampStr.length - 4);
+            const randomStr = Math.floor(100 + Math.random() * 900).toString();
+            activeAttemptRef.current = {
+                signature: attemptSignature,
+                idempotencyKey: crypto.randomUUID(),
+                displayId: `OUTLET-${shortTime}${randomStr}`
+            };
+        }
+        const { idempotencyKey, displayId } = activeAttemptRef.current;
 
         const isSplit = paymentMode === 'Split';
         const isPod = paymentMode === 'Pay on Delivery';
@@ -685,9 +710,9 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
             }
         };
 
-        const idempotencyKey = crypto.randomUUID();
-
         // 2. Call Centralized Backend API (Idempotent)
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 45000);
         try {
             const response = await fetch(`${API_BASE_URL}/api/orders/create`, {
                 method: 'POST',
@@ -695,8 +720,10 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                     'Content-Type': 'application/json',
                     'x-idempotency-key': idempotencyKey
                 },
-                body: JSON.stringify(orderData)
+                body: JSON.stringify(orderData),
+                signal: controller.signal
             });
+            clearTimeout(timeoutId);
 
             if (!response.ok) {
                 let errData: any = {};
@@ -707,7 +734,6 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                     const text = await response.text();
                     if (response.status === 403 && text.includes("Checking your browser")) {
                         alert('Hostinger Bot Protection is blocking the API request. Please disable it in hPanel.');
-                        setPlacingOrder(false);
                         return;
                     }
                     errData = { error: `Server returned ${response.status}: ${response.statusText}` };
@@ -715,15 +741,18 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                 const errorMsg = errData.details || errData.error || 'Failed to place order';
                 console.error("Order API rejection:", errorMsg);
                 alert(`Order Placement Failed: ${errorMsg}`);
-                setPlacingOrder(false);
                 return;
             }
 
             const result = await response.json();
 
+            // Clear attempt ref only after backend confirms order creation
+            activeAttemptRef.current = null;
+
             // Construct a displayable order object for the receipt modal
             const displayOrder = {
                 ...orderData,
+                display_id: result.display_id || orderData.display_id,
                 id: result.id || result.idempotencyKey || idempotencyKey,
             };
 
@@ -731,21 +760,24 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
             setShowReceipt(true);
             setCart([]); 
         } catch (fetchError: any) {
+            clearTimeout(timeoutId);
             console.error("Network error during order placement:", fetchError);
             
             if (fetchError && fetchError.message && fetchError.message.includes('Bot Protection')) {
                 alert(fetchError.message);
-                setPlacingOrder(false);
                 return;
             }
 
-            // Genuinely offline or network disconnected
+            // Clear attempt ref once moved to outbox (outbox retains the same idempotencyKey)
+            activeAttemptRef.current = null;
+
+            // Genuinely offline, timed out, or network disconnected
             const offlineOrder = {
                 ...orderData,
                 idempotencyKey,
                 offline_at: new Date().toISOString()
             };
-            setOutbox(prev => [...prev, offlineOrder]);
+            setOutbox(prev => (prev.some(i => i.idempotencyKey === idempotencyKey) ? prev : [...prev, offlineOrder]));
             
             // Still show receipt for the customer, but mark it as "Queued"
             setLastOrder({
@@ -755,21 +787,22 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
             });
             setShowReceipt(true);
             setCart([]);
-            alert("Network connection issue. Order has been saved locally and will sync when connection returns.");
+            alert("Slow or disconnected network. Order is saved locally with duplicate protection and will sync automatically.");
         }
     } catch (e) {
         console.error("Failed to place outlet order:", e);
         alert("Failed to place order: " + (e as Error).message);
     } finally {
+        placingOrderRef.current = false;
         setPlacingOrder(false);
     }
   };
 
   const syncOutbox = async () => {
-    if (outbox.length === 0 || isOffline) return;
+    if (syncingOutboxRef.current || outbox.length === 0 || isOffline) return;
+    syncingOutboxRef.current = true;
     
-    const remainingOutbox = [...outbox];
-    const item = remainingOutbox[0];
+    const item = outbox[0];
     
     try {
         const response = await fetch(`${API_BASE_URL}/api/orders/create`, {
@@ -786,6 +819,8 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
         }
     } catch (e) {
         console.error("Sync failed for item:", item.idempotencyKey, e);
+    } finally {
+        syncingOutboxRef.current = false;
     }
   };
 
@@ -800,6 +835,7 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
   };
 
   const handleNewOrder = () => {
+    activeAttemptRef.current = null;
     setShowReceipt(false);
     setLastOrder(null);
     setReceiptTab('customer');
@@ -1797,6 +1833,7 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                     )}
 
                     <button 
+                        type="button"
                         onClick={handlePlaceOrder}
                         disabled={cart.length === 0 || placingOrder || isSplitMismatch}
                         style={{ 
@@ -1809,6 +1846,8 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                             fontWeight: '900', 
                             fontSize: '16px',
                             cursor: (cart.length === 0 || placingOrder || isSplitMismatch) ? 'not-allowed' : 'pointer',
+                            pointerEvents: placingOrder ? 'none' : 'auto',
+                            opacity: placingOrder ? 0.75 : 1,
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
