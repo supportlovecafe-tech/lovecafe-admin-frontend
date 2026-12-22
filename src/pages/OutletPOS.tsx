@@ -56,6 +56,10 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
     total: 0
   });
   const [isValidating, setIsValidating] = useState(false);
+  const [validatedCartSignature, setValidatedCartSignature] = useState('');
+  const [validationError, setValidationError] = useState<string | null>(null);
+  const [validationRetryNonce, setValidationRetryNonce] = useState(0);
+  const validationSeqRef = useRef(0);
   const [feeSettings, setFeeSettings] = useState<any>(null);
 
   // Addons State
@@ -128,7 +132,7 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
   const fetchMenu = async () => {
     setLoading(true);
     const cinemaId = user?.cinema_id || user?.cinemaId;
-    let foodQuery = supabase.from('food_items').select('id, name, description, price, image_url, category, cinema_id, is_available, is_veg').eq('is_available', true);
+    let foodQuery = supabase.from('food_items').select('id, name, description, price, image_url, category, cinema_id, is_available, is_veg, apply_gst').eq('is_available', true);
     let comboQuery = supabase.from('combos').select('id, name, description, price, image_url, category, cinema_id, is_available, combo_items(*)').eq('is_available', true);
     let addonGroupQuery = supabase.from('addon_groups').select('*, addon_options(*)').order('sort_order', { ascending: true });
     let addonAssignQuery = supabase.from('addon_group_assignments').select('*');
@@ -344,79 +348,132 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
       });
   }, [foods, activeCategory, searchTerm]);
 
+  const getCartSignature = (items: any[]) =>
+    items
+      .map((i) => {
+        const id = i.cartKey || i.id || i.food_id || i.combo_id || '';
+        const price = Number(i.price) || 0;
+        const qty = Number(i.quantity) || 0;
+        const addonsSig = JSON.stringify(i.addons || []);
+        return `${id}:${qty}:${price}:${addonsSig}:${i.offer_id || ''}`;
+      })
+      .join('|');
+
+  const computeLocalBreakdown = (items: any[], feeCfg: any) => {
+    const enableGst = feeCfg?.enable_gst !== undefined
+      ? Boolean(feeCfg.enable_gst)
+      : (feeCfg?.enable_cgst_sgst !== undefined ? Boolean(feeCfg.enable_cgst_sgst) : true);
+    const posFeePercent = feeCfg?.pos_fee_percent !== undefined ? Number(feeCfg.pos_fee_percent) : 0;
+    const applicableCategories: string[] = Array.isArray(feeCfg?.applicable_categories)
+      ? feeCfg.applicable_categories
+      : ['ALL'];
+
+    const st = items.reduce((sum, item) => sum + ((Number(item.price) || 0) * (Number(item.quantity) || 0)), 0);
+    const taxableSt = items.reduce((sum, item) => sum + (item.apply_gst !== false ? ((Number(item.price) || 0) * (Number(item.quantity) || 0)) : 0), 0);
+    const calcCgst = enableGst ? Math.round(taxableSt * 0.025 * 100) / 100 : 0;
+    const calcSgst = enableGst ? Math.round(taxableSt * 0.025 * 100) / 100 : 0;
+
+    let feeTaxableSt = 0;
+    for (const item of items) {
+      const isCombo = item.is_combo === true;
+      const cat = String(item.category || item.food_category || '').toUpperCase();
+      if (applicableCategories.includes('ALL') || (!isCombo && applicableCategories.includes(cat))) {
+        feeTaxableSt += (Number(item.price) || 0) * (Number(item.quantity) || 0);
+      }
+    }
+    const calcPlatformCharges = Math.round(feeTaxableSt * (posFeePercent / 100) * 100) / 100;
+
+    return {
+      subtotal: Math.round(st * 100) / 100,
+      discount: 0,
+      cgst: calcCgst,
+      sgst: calcSgst,
+      platform_charges: calcPlatformCharges,
+      total: Math.round((st + calcCgst + calcSgst + calcPlatformCharges) * 100) / 100
+    };
+  };
+
+  const currentCartSignature = useMemo(() => getCartSignature(cart), [cart]);
+  const isCartVerified = cart.length > 0 && !isValidating && !validationError && validatedCartSignature === currentCartSignature;
+
   // Effect to validate cart via Backend API
   useEffect(() => {
     if (cart.length === 0) {
-        setBreakdown({ subtotal: 0, cgst: 0, sgst: 0, platform_charges: 0, total: 0 });
+        validationSeqRef.current += 1;
+        setBreakdown({ subtotal: 0, discount: 0, cgst: 0, sgst: 0, platform_charges: 0, total: 0 });
+        setValidatedCartSignature('');
+        setValidationError(null);
+        setIsValidating(false);
         return;
     }
 
-    // Immediate local optimistic breakdown so UI updates instantly with addons
-    const st = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-    const taxableSt = cart.reduce((sum, item) => sum + (item.apply_gst !== false ? (item.price * item.quantity) : 0), 0);
-    const cgst = Math.round(taxableSt * 0.025 * 100) / 100;
-    const sgst = Math.round(taxableSt * 0.025 * 100) / 100;
-    setBreakdown((prev: any) => ({
-        ...prev,
-        subtotal: st,
-        cgst,
-        sgst,
-        total: Math.round((st + cgst + sgst + (prev?.platform_charges || 0)) * 100) / 100
-    }));
+    const seq = ++validationSeqRef.current;
+    const cartSig = getCartSignature(cart);
+    const local = computeLocalBreakdown(cart, feeSettings);
+
+    // Immediate local optimistic breakdown + lock checkout until server confirms this exact cart
+    setBreakdown(local);
+    setValidationError(null);
+    setIsValidating(true);
 
     const activeCinemaId = (user?.cinema_id && user.cinema_id !== 'default') ? user.cinema_id : (user?.cinemaId || (foods[0]?.cinema_id || null));
+    const controller = new AbortController();
 
     const validateCart = async () => {
-        setIsValidating(true);
+        if (controller.signal.aborted || seq !== validationSeqRef.current) return;
         try {
             const response = await fetch(`${API_BASE_URL}/api/orders/validate`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ items: cart, cinema_id: activeCinemaId, is_pos: true })
+                body: JSON.stringify({ items: cart, cinema_id: activeCinemaId, is_pos: true }),
+                signal: controller.signal
             });
-            const data = await response.json();
-            if (data.success && data.breakdown) {
-                // Safeguard: Ensure cart subtotal with addons is never downgraded by server breakdown
-                const localSubtotal = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-                if (data.breakdown.subtotal < localSubtotal) {
-                    const diff = localSubtotal - data.breakdown.subtotal;
-                    const extraCgst = Math.round(diff * 0.025 * 100) / 100;
-                    const extraSgst = Math.round(diff * 0.025 * 100) / 100;
-                    setBreakdown({
-                        ...data.breakdown,
-                        subtotal: localSubtotal,
-                        cgst: Math.round((data.breakdown.cgst + extraCgst) * 100) / 100,
-                        sgst: Math.round((data.breakdown.sgst + extraSgst) * 100) / 100,
-                        total: Math.round((data.breakdown.total + diff + extraCgst + extraSgst) * 100) / 100
-                    });
-                } else {
-                    setBreakdown(data.breakdown);
-                }
-            }
-        } catch (e) {
-            console.error("Local validation fallback (Offline):", e);
-            // Local fallback if offline
-            const st = cart.reduce((sum, item) => sum + (item.price * item.quantity), 0);
-            
-            const platformCharges = 0; // Default to 0 when offline
-            const cgst = Math.round(st * 0.025 * 100) / 100;
-            const sgst = Math.round(st * 0.025 * 100) / 100;
 
-            setBreakdown({
-                subtotal: st,
-                cgst,
-                sgst,
-                platform_charges: platformCharges,
-                total: st + cgst + sgst + platformCharges
-            });
+            const contentType = response.headers.get('content-type') || '';
+            const data = contentType.includes('application/json') ? await response.json() : null;
+
+            if (controller.signal.aborted || seq !== validationSeqRef.current) return;
+
+            if (!response.ok || !data?.success || !data?.breakdown) {
+                const msg = (Array.isArray(data?.errors) && data.errors.join(', '))
+                  || data?.error
+                  || `Price verification failed (${response.status})`;
+                setValidationError(msg);
+                setValidatedCartSignature('');
+                return;
+            }
+
+            // Always use authoritative server breakdown when server confirms current cart
+            setBreakdown(data.breakdown);
+            setValidatedCartSignature(cartSig);
+            setValidationError(null);
+        } catch (e: any) {
+            if (e?.name === 'AbortError' || controller.signal.aborted || seq !== validationSeqRef.current) {
+                return;
+            }
+            if (!navigator.onLine) {
+                // Only allow local calculation when genuinely offline (outbox sync mode)
+                setBreakdown(computeLocalBreakdown(cart, feeSettings));
+                setValidatedCartSignature(cartSig);
+                setValidationError(null);
+            } else {
+                console.error("Price validation failed:", e);
+                setValidatedCartSignature('');
+                setValidationError('Unable to verify order total with server. Tap Retry before billing.');
+            }
         } finally {
-            setIsValidating(false);
+            if (seq === validationSeqRef.current) {
+                setIsValidating(false);
+            }
         }
     };
 
-    const timeout = setTimeout(validateCart, 300);
-    return () => clearTimeout(timeout);
-  }, [cart, user?.cinema_id, user?.cinemaId, foods]);
+    const timeout = setTimeout(validateCart, 250);
+    return () => {
+        clearTimeout(timeout);
+        controller.abort();
+    };
+  }, [cart, user?.cinema_id, user?.cinemaId, foods, feeSettings, validationRetryNonce]);
 
   const { subtotal, cgst, sgst, platform_charges, total } = breakdown;
 
@@ -531,6 +588,11 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
   const handlePlaceOrder = async () => {
     if (placingOrderRef.current) return;
     if (cart.length === 0) return;
+    if (!isCartVerified) {
+        setIsMobileCartOpen(true);
+        alert(validationError || "Please wait a moment while the server verifies the updated order total.");
+        return;
+    }
     if (!customerPhone || !screenNumber || !seatNumber) {
         setIsMobileCartOpen(true);
         alert("Please provide customer phone, screen number, and seat number.");
@@ -749,9 +811,21 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
             // Clear attempt ref only after backend confirms order creation
             activeAttemptRef.current = null;
 
-            // Construct a displayable order object for the receipt modal
+            // Construct a displayable order object using server-verified totals/breakdown when returned
+            const verifiedTotal = result.total_amount !== undefined ? Number(result.total_amount) : orderData.total_amount;
+            const verifiedMetadata = result.breakdown ? {
+                ...orderData.metadata,
+                subtotal: result.breakdown.subtotal,
+                cgst: result.breakdown.cgst,
+                sgst: result.breakdown.sgst,
+                platform_charges: result.breakdown.platform_charges,
+                discount_amount: result.breakdown.discount || 0,
+            } : orderData.metadata;
+
             const displayOrder = {
                 ...orderData,
+                total_amount: verifiedTotal,
+                metadata: verifiedMetadata,
                 display_id: result.display_id || orderData.display_id,
                 id: result.id || result.idempotencyKey || idempotencyKey,
             };
@@ -1790,6 +1864,12 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                             <span>Subtotal</span>
                             <span style={{ color: 'white', fontWeight: '600' }}>₹{subtotal.toFixed(2)}</span>
                         </div>
+                        {Number(breakdown?.discount || 0) > 0 && (
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: '#4ade80' }}>
+                                <span>Offer Discount</span>
+                                <span style={{ fontWeight: '600' }}>-₹{Number(breakdown.discount).toFixed(2)}</span>
+                            </div>
+                        )}
                         {cgst > 0 && (
                             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: 'var(--text-muted)' }}>
                                 <span>CGST (2.5%)</span>
@@ -1807,11 +1887,54 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                             <span style={{ color: 'white' }}>₹{platform_charges.toFixed(2)}</span>
                         </div>
                         <div style={{ height: '1px', background: 'rgba(255,255,255,0.12)', margin: '4px 0' }}></div>
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '17px', fontWeight: 'bold', color: 'white' }}>
-                            <span>Grand Total</span>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '17px', fontWeight: 'bold', color: 'white' }}>
+                            <span style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                Grand Total
+                                {isValidating && (
+                                    <span style={{ fontSize: '11px', fontWeight: 700, color: '#fbbf24', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                        <Loader2 className="animate-spin" size={12} /> Syncing
+                                    </span>
+                                )}
+                            </span>
                             <span style={{ color: 'var(--accent-gold)', fontSize: '20px', fontWeight: '900' }}>₹{total.toFixed(2)}</span>
                         </div>
                     </div>
+
+                    {validationError && (
+                        <div style={{
+                            background: 'rgba(239, 68, 68, 0.15)',
+                            border: '1px solid rgba(239, 68, 68, 0.4)',
+                            borderRadius: '10px',
+                            padding: '10px 12px',
+                            marginBottom: '10px',
+                            color: '#fca5a5',
+                            fontSize: '12px',
+                            fontWeight: 700,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '8px'
+                        }}>
+                            <span>{validationError}</span>
+                            <button
+                                type="button"
+                                onClick={() => setValidationRetryNonce(n => n + 1)}
+                                style={{
+                                    background: 'rgba(255,255,255,0.12)',
+                                    border: '1px solid rgba(255,255,255,0.25)',
+                                    color: 'white',
+                                    borderRadius: '6px',
+                                    padding: '4px 10px',
+                                    fontSize: '11px',
+                                    fontWeight: 800,
+                                    cursor: 'pointer',
+                                    flexShrink: 0
+                                }}
+                            >
+                                Retry
+                            </button>
+                        </div>
+                    )}
 
                     {isSplitMismatch && (
                         <div style={{ 
@@ -1835,29 +1958,35 @@ export default function OutletPOS({ user, onLogout }: { user: any; onLogout?: ()
                     <button 
                         type="button"
                         onClick={handlePlaceOrder}
-                        disabled={cart.length === 0 || placingOrder || isSplitMismatch}
+                        disabled={cart.length === 0 || placingOrder || isSplitMismatch || !isCartVerified}
                         style={{ 
                             width: '100%', 
                             padding: '16px', 
-                            background: (cart.length === 0 || isSplitMismatch) ? 'rgba(255,255,255,0.1)' : 'var(--primary-glow)', 
-                            color: (cart.length === 0 || isSplitMismatch) ? 'rgba(255,255,255,0.3)' : 'white', 
+                            background: (cart.length === 0 || isSplitMismatch || !isCartVerified) ? 'rgba(255,255,255,0.1)' : 'var(--primary-glow)', 
+                            color: (cart.length === 0 || isSplitMismatch || !isCartVerified) ? 'rgba(255,255,255,0.3)' : 'white', 
                             border: 'none', 
                             borderRadius: '14px', 
                             fontWeight: '900', 
                             fontSize: '16px',
-                            cursor: (cart.length === 0 || placingOrder || isSplitMismatch) ? 'not-allowed' : 'pointer',
+                            cursor: (cart.length === 0 || placingOrder || isSplitMismatch || !isCartVerified) ? 'not-allowed' : 'pointer',
                             pointerEvents: placingOrder ? 'none' : 'auto',
                             opacity: placingOrder ? 0.75 : 1,
                             display: 'flex',
                             alignItems: 'center',
                             justifyContent: 'center',
                             gap: '8px',
-                            boxShadow: (cart.length > 0 && !isSplitMismatch) ? '0 4px 20px rgba(255, 47, 146, 0.4)' : 'none',
+                            boxShadow: (cart.length > 0 && !isSplitMismatch && isCartVerified) ? '0 4px 20px rgba(255, 47, 146, 0.4)' : 'none',
                             transition: 'all 0.2s'
                         }}
                     >
-                        {placingOrder ? <Loader2 className="animate-spin" size={20} /> : <CheckCircle size={20} />}
-                        {placingOrder ? 'PLACING ORDER...' : (isSplitMismatch ? 'SPLIT AMOUNT MISMATCH' : 'PLACE ORDER')}
+                        {placingOrder || (cart.length > 0 && !isCartVerified && !validationError) ? <Loader2 className="animate-spin" size={20} /> : (validationError ? <AlertCircle size={20} /> : <CheckCircle size={20} />)}
+                        {placingOrder
+                            ? 'PLACING ORDER...'
+                            : (validationError
+                                ? 'PRICE CHECK FAILED'
+                                : (!isCartVerified && cart.length > 0
+                                    ? 'VERIFYING TOTAL...'
+                                    : (isSplitMismatch ? 'SPLIT AMOUNT MISMATCH' : 'PLACE ORDER')))}
                     </button>
                 </div>
             </div>
